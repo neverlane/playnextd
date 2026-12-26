@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""playnextd: the "up next" queue of web players and Spotify, for bars, widgets and scripts.
+
+usage: playnextd [COMMAND]
+
+  run              the daemon (default); `setup service` starts it with your session
+  watch            print the queue as JSON lines, one per change; read JSON lines to play a track
+  list             print the current queue once
+  play N           play track number N of `list`
+  waybar           output for a Waybar custom module
+  setup browser    write the browser extension, ready for "Load unpacked"
+  setup spotify    write the Spicetify extension
+  setup service    write and start the systemd user service
+
+environment: PLAYNEXTD_PORT (default 47325), the same for the daemon and for `setup`
+"""
+import asyncio, base64, hashlib, hmac, html, json, os, secrets, shutil, socket, struct, subprocess, sys, time
+
+PORT = int(os.environ.get("PLAYNEXTD_PORT", 47325))
+# the extension's ID is fixed by "key" in extension/manifest.json
+ORIGINS = {"https://xpui.app.spotify.com": "spotify", "chrome-extension://aihfnfakinjgiippahfoeidppbdnidgj": "web"}
+HOME = os.path.expanduser("~")
+HERE = os.path.dirname(os.path.realpath(__file__))
+TOKEN = os.path.join(os.environ.get("XDG_STATE_HOME") or HOME + "/.local/state", "playnextd/token")
+SOCKET = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "playnextd.sock")
+LIMIT = 1 << 20
+TRACKS = 30
+
+
+def token():
+    if not os.path.exists(TOKEN):
+        os.makedirs(os.path.dirname(TOKEN), mode=0o700, exist_ok=True)
+        write_private(TOKEN, secrets.token_hex(24))
+    with open(TOKEN) as f:
+        return f.read().strip()
+
+
+def write_private(path, text):
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(text)
+
+
+# ---- daemon: senders (browser, spotify) come over a websocket, readers over a unix socket
+
+def clean(source, msg):
+    """Only known fields, and nothing long: a web page wrote this."""
+    text = lambda v: v[:300] if isinstance(v, str) else ""
+    art = lambda v: v if isinstance(v, str) and v.startswith("https://") and len(v) < 2000 else ""
+    return {"source": source, "playing": msg.get("playing") is True, "now": text(msg.get("now")), "queue": [
+        {"uri": text(t.get("uri")), "uid": text(t.get("uid")), "title": text(t.get("title")),
+         "artist": text(t.get("artist")), "art": art(t.get("art")), "queued": t.get("queued") is True}
+        for t in msg["queue"][:TRACKS]]}
+
+
+def frame(op, data):
+    n = len(data)
+    size = bytes([n]) if n < 126 else b"\x7e" + struct.pack(">H", n) if n < 65536 else b"\x7f" + struct.pack(">Q", n)
+    return bytes([0x80 | op]) + size + data
+
+
+async def read_frame(r):
+    a, b = await r.readexactly(2)
+    n = b & 127
+    if n == 126:
+        n, = struct.unpack(">H", await r.readexactly(2))
+    elif n == 127:
+        n, = struct.unpack(">Q", await r.readexactly(8))
+    if n > LIMIT or not b & 128:
+        raise ValueError("bad frame")
+    mask = await r.readexactly(4)
+    data = await r.readexactly(n)
+    return a >> 7, a & 15, bytes(c ^ mask[i & 3] for i, c in enumerate(data))
+
+
+class Daemon:
+    def __init__(self):
+        self.senders = {}   # connection: its source
+        self.readers = set()
+        self.states = {}    # source: its last state
+        self.token = token()
+
+    def publish(self, state):
+        source = state["source"]
+        if self.states.get(source) == state:
+            return
+        # the latest change goes last: readers use the order to choose a source
+        self.states.pop(source, None)
+        if state["queue"] is not None:
+            self.states[source] = state
+        line = (json.dumps(state) + "\n").encode()
+        for w in list(self.readers):
+            if w.transport.get_write_buffer_size() > LIMIT:   # it stopped reading
+                self.readers.discard(w)
+                w.transport.abort()
+            else:
+                w.write(line)
+
+    async def sender(self, r, w):
+        try:
+            head = (await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 5)).decode("latin1").split("\r\n")
+            h = {k.lower(): v.strip() for k, _, v in (l.partition(":") for l in head[1:])}
+            path = head[0].split(" ")[1]
+            known = hmac.compare_digest(path.encode("latin1"), ("/" + self.token).encode())
+            if h.get("origin") not in ORIGINS or not known or "sec-websocket-key" not in h:
+                w.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await w.drain()
+                return
+            accept = base64.b64encode(hashlib.sha1((h["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            w.write(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode())
+            source = self.senders[w] = ORIGINS[h["origin"]]
+            text = b""
+            while True:
+                fin, op, data = await read_frame(r)
+                if op == 8:
+                    break
+                if op == 9:
+                    w.write(frame(10, data))
+                elif op in (0, 1):
+                    text += data
+                    if len(text) > LIMIT:
+                        break
+                    if fin:
+                        msg = json.loads(text)
+                        text = b""
+                        if "queue" in msg:   # an empty one only keeps the connection open
+                            self.publish(clean(source, msg))
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, ConnectionError,
+                ValueError, KeyError, IndexError, TypeError, AttributeError):
+            pass
+        finally:
+            source = self.senders.pop(w, None)
+            if source and source not in self.senders.values():
+                self.publish({"source": source, "playing": False, "now": "", "queue": None})
+            w.close()
+
+    async def reader(self, r, w):
+        try:
+            for state in self.states.values():
+                w.write((json.dumps(state) + "\n").encode())
+            w.write(b"{}\n")   # that was all there is now
+            self.readers.add(w)
+            while line := await r.readline():
+                try:
+                    t = json.loads(line)
+                    source, msg = t["source"], {"uri": str(t["uri"]), "uid": str(t.get("uid", ""))}
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                for c, s in self.senders.items():
+                    if s == source:
+                        c.write(frame(1, json.dumps(msg).encode()))
+        except (ConnectionError, ValueError):
+            pass
+        finally:
+            self.readers.discard(w)
+            w.close()
+
+    async def run(self):
+        try:
+            web = await asyncio.start_server(self.sender, "127.0.0.1", PORT)
+        except OSError as e:
+            sys.exit(f"playnextd: port {PORT}: {e.strerror}; is it running already?")
+        # the port is ours, so a socket that is still there was left by a daemon that is gone
+        if os.path.exists(SOCKET):
+            os.unlink(SOCKET)
+        old = os.umask(0o177)
+        try:
+            local = await asyncio.start_unix_server(self.reader, SOCKET)
+        finally:
+            os.umask(old)
+        await asyncio.gather(web.serve_forever(), local.serve_forever())
+
+
+# ---- readers
+
+def connect():
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(SOCKET)
+    return s
+
+
+def current(states):
+    """The source that plays, else the one that changed last."""
+    live = [s for s in states.values() if s["queue"] is not None]
+    return next((s for s in reversed(live) if s["playing"]), live[-1] if live else None)
+
+
+def snapshot():
+    try:
+        s = connect()
+    except OSError:
+        sys.exit("playnextd: the daemon is not running (`playnextd setup service`, or `playnextd run`)")
+    states = {}
+    for line in s.makefile():
+        state = json.loads(line)
+        if not state:
+            break
+        states[state["source"]] = state
+    return s, current(states)
+
+
+def label(t):
+    return f"{t['artist']} - {t['title']}" if t["artist"] else t["title"]
+
+
+def follow(show):
+    """Calls show(state) for every change, and waits for the daemon when it is away."""
+    seen = set()
+    while True:
+        try:
+            with connect() as s:
+                show.socket = s
+                for line in s.makefile():
+                    state = json.loads(line)
+                    if state:
+                        seen.add(state["source"])
+                        show(state)
+        except OSError:
+            pass
+        show.socket = None
+        for source in sorted(seen):
+            show({"source": source, "playing": False, "now": "", "queue": None})
+        seen.clear()
+        time.sleep(2)
+
+
+def watch():
+    import threading
+
+    def show(state):
+        print(json.dumps(state), flush=True)
+    show.socket = None
+
+    def orders():
+        for line in sys.stdin:
+            try:
+                show.socket.sendall(line.encode())
+            except (OSError, AttributeError):
+                pass
+    threading.Thread(target=orders, daemon=True).start()
+    follow(show)
+
+
+def waybar():
+    states = {}
+
+    def show(state):
+        states.pop(state["source"], None)
+        states[state["source"]] = state
+        now = current(states)
+        rows = [html.escape(label(t), quote=False) for t in now["queue"]] if now else []
+        print(json.dumps({"text": rows[0] if rows else "", "tooltip": "\n".join(f"{i}. {r}" for i, r in enumerate(rows[:15], 1)),
+                          "class": now["source"] if rows else "empty"}), flush=True)
+    follow(show)
+
+
+def listing():
+    _, state = snapshot()
+    for i, t in enumerate(state["queue"] if state else [], 1):
+        print(f"{i:2}  {label(t)}")
+
+
+def play(n):
+    s, state = snapshot()
+    if not state or not 1 <= n <= len(state["queue"]):
+        sys.exit(f"playnextd: there is no track {n} in the queue")
+    t = state["queue"][n - 1]
+    s.sendall((json.dumps({"source": state["source"], "uri": t["uri"], "uid": t["uid"]}) + "\n").encode())
+
+
+# ---- setup
+
+def setup_browser():
+    out = os.path.join(os.environ.get("XDG_DATA_HOME") or HOME + "/.local/share", "playnextd/extension")
+    os.makedirs(out, mode=0o700, exist_ok=True)
+    os.chmod(out, 0o700)
+    for name in os.listdir(os.path.join(HERE, "extension")):
+        shutil.copyfile(os.path.join(HERE, "extension", name), os.path.join(out, name))
+    write_private(os.path.join(out, "config.js"), f'const PORT = {PORT}, TOKEN = "{token()}";\n')
+    print(f"Open chrome://extensions, turn on Developer mode, press Load unpacked and choose:\n  {out}\nThen reload the tabs with music.")
+
+
+def setup_spotify():
+    out = os.path.join(os.environ.get("XDG_CONFIG_HOME") or HOME + "/.config", "spicetify/Extensions/playnextd.js")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(os.path.join(HERE, "spicetify/playnextd.js")) as f:
+        write_private(out, f.read().replace("@PORT@", str(PORT)).replace("@TOKEN@", token()))
+    print("Now run:\n  spicetify config extensions playnextd.js\n  spicetify apply")
+
+
+def setup_service():
+    out = os.path.join(os.environ.get("XDG_CONFIG_HOME") or HOME + "/.config", "systemd/user/playnextd.service")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w") as f:
+        f.write(f"""[Unit]
+Description=Up next queue of web players and Spotify
+
+[Service]
+ExecStart="{os.path.realpath(__file__)}" run
+Environment=PLAYNEXTD_PORT={PORT}
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+""")
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", "--now", "playnextd.service"], check=True)
+
+
+def main(args):
+    commands = {(): lambda: asyncio.run(Daemon().run()), ("run",): lambda: asyncio.run(Daemon().run()),
+                ("watch",): watch, ("waybar",): waybar, ("list",): listing, ("setup", "browser"): setup_browser,
+                ("setup", "spotify"): setup_spotify, ("setup", "service"): setup_service}
+    if len(args) == 2 and args[0] == "play" and args[1].isdecimal():
+        play(int(args[1]))
+    elif tuple(args) in commands:
+        commands[tuple(args)]()
+    else:
+        print(__doc__.strip())
+        sys.exit(args not in (["help"], ["-h"], ["--help"]))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (KeyboardInterrupt, BrokenPipeError):
+        os._exit(0)

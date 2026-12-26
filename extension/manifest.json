@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "playnextd",
+  "description": "Sends the queue of SoundCloud, YouTube Music and YouTube to playnextd on this computer.",
+  "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmUPheMrxmAjAM1rscMZwtAMeqmP3CbWUvpVzYm1xY2PUrm00bi4CclPQ4TvatNmodj3ALUtCD18glXCdEwuzwdXLIMwA6+elIYFzvMbIDsyIammtQtG7i8VvJFjXfIvz4JkIRhhr7uPeTLPdAuZWUHDPuCQBtr6gDPalKellGyrAd+a+UVBJRA5BdDMK37hCsw3a/SEUwouFyYo0KH4NXdEPmBewVlZnOl7Ef6OLXmkd0FMqOzjDE2ggxNreP+2oRwfrSpwaGsv7lSI3p4ot/TcGJmcag2pxRAYyqSX/mBtdRYSvWfvjo73EZ/rHY0YWsbkvd3JVaw/Y5mEav59qCwIDAQAB",
+  "minimum_chrome_version": "116",
+  "background": { "service_worker": "worker.js" },
+  "host_permissions": ["http://127.0.0.1/*"],
+  "content_scripts": [
+    { "matches": ["https://soundcloud.com/*", "https://music.youtube.com/*", "https://www.youtube.com/*"], "js": ["page.js"], "world": "MAIN", "run_at": "document_idle" },
+    { "matches": ["https://soundcloud.com/*", "https://music.youtube.com/*", "https://www.youtube.com/*"], "js": ["bridge.js"], "run_at": "document_start" }
+  ]
+}

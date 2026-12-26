@@ -1,0 +1,9 @@
+// add "custom/playnext" to one of your module lists
+"custom/playnext": {
+    "exec": "playnextd waybar",
+    "return-type": "json",
+    "format": "next: {}",
+    "max-length": 40,
+    "hide-empty-text": true,
+    "on-click": "playnextd play 1"
+}
